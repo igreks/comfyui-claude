@@ -18,7 +18,7 @@ A ComfyUI custom node that embeds a Claude AI assistant directly into the ComfyU
 ## Installation
 
 ```bash
-git clone https://github.com/youruser/comfyui-claude
+git clone https://github.com/igreks/comfyui-claude
 cd comfyui-claude
 ./install.sh                        # auto-detects ComfyUI
 # or
