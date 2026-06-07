@@ -1,6 +1,6 @@
 {
   "claude_bin": "",
   "default_model": "",
-  "timeout_chat": 120,
+  "timeout_chat": 420,
   "timeout_amend": 500
 }

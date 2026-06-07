@@ -9,8 +9,7 @@ from aiohttp import web
 from server import PromptServer
 
 WEB_DIRECTORY = "./js"
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
+# NODE_CLASS_MAPPINGS / NODE_DISPLAY_NAME_MAPPINGS are defined at the bottom of this file.
 
 log = logging.getLogger("comfyui-claude")
 logging.basicConfig(level=logging.DEBUG, format="[%(name)s] %(levelname)s %(message)s")
@@ -25,6 +24,15 @@ _DEFAULTS = {
     "timeout_amend": 300,    # seconds for amend requests (large prompts)
 }
 _config_cache = None
+
+DEFAULT_CRITIQUE_QUESTION = (
+    "You are a critical photography and image-quality reviewer. Examine this AI-generated image "
+    "and report concrete defects only. Check for: anatomy errors (hands, fingers, eyes, teeth, ears), "
+    "unnatural/plastic or waxy skin, lighting and shadow inconsistencies, color banding or oversaturation, "
+    "blur or lack of fine detail, warped backgrounds, duplicated objects, text/watermark artifacts, and "
+    "any other 'AI tell'. Be specific and concise: a short bulleted list of the problems you actually see. "
+    "If the image already looks photorealistic and clean, say so."
+)
 
 
 def _load_config():
@@ -262,6 +270,19 @@ LITEGRAPH FORMAT RULES (follow exactly):
 - Place new nodes to the right of or below related nodes; avoid overlapping.
 - Preserve all existing node IDs and connections unless the command explicitly requires changes.
 
+QUALITY & PHOTOREALISM TUNING KNOWLEDGE (apply when the command is about image quality, realism, sharpness, detail, or removing artifacts):
+- Sampler/scheduler: for photorealism prefer dpmpp_2m, dpmpp_2m_sde, or dpmpp_3m_sde with the karras or sgm_uniform scheduler. euler_a is fine but softer. Very low step counts cause noise/artifacts.
+- Steps: 25-40 for SD1.5/SDXL is a good photoreal range; under ~20 often leaves residual noise. Flux looks clean around 20-30 steps.
+- CFG: keep moderate to avoid the "burnt"/oversaturated look that reads as fake. SD1.5/SDXL: ~4-7. Flux: use the FluxGuidance node (~3.5), not high CFG. Excessive CFG creates halos, oversaturation, and edge artifacts.
+- Native resolution: generate at the model's native size to avoid duplicated limbs/faces. SD1.5 ~512-768, SDXL ~1024, Flux ~1024. Avoid extreme aspect ratios in a single pass.
+- Hires / second pass: the single biggest realism gain. Add a latent upscale (1.5-2x, e.g. LatentUpscaleBy or an ESRGAN-style ImageUpscaleWithModel) followed by a second KSampler at denoise ~0.35-0.5. This adds fine texture and removes low-res artifacts.
+- VAE: a correct VAE fixes washed-out colors and blocky artifacts. SD1.5 -> vae-ft-mse-840000; SDXL -> sdxl_vae (or the baked-in VAE). Use one from the installed list when available.
+- Detailers: for faces/eyes/hands add a detail pass (FaceDetailer / ADetailer-style, or a cropped second sampler) — this resolves the most common "AI tell" artifacts. Only suggest detailer nodes if such custom nodes appear installed; otherwise recommend a manual second-pass crop or note the dependency.
+- Negative prompt (SD1.5/SDXL only — Flux does not use a classic negative without special nodes): strengthen with terms like "deformed, extra fingers, mutated hands, bad anatomy, lowres, jpeg artifacts, blurry, plastic skin, oversaturated, watermark".
+- Positive prompt: nudge toward realism with concrete photographic terms (e.g. "natural skin texture, soft natural lighting, shot on 85mm, shallow depth of field") rather than vague boosters.
+- Determinism: do not randomize a fixed seed the user set; preserve seed/control_after_generate so they can compare before/after.
+- When the user pastes an image critique, map each named defect to the specific parameter/node change that fixes it (e.g. "waxy skin" -> add hires second pass + skin texture prompt; "banding" -> correct VAE; "extra fingers" -> hand detailer + negative terms).
+
 MODEL CONSTRAINTS:
 - Use only nodes and architectures compatible with the detected model type.
 - If the command requires a model not present in the installed list: recommend the best specific model filename to download given the GPU VRAM, state which subfolder of ComfyUI/models/ to place it in, and explain why it is the best choice for this hardware."""
@@ -291,3 +312,131 @@ async def claude_analyze_image(request):
     status = 500 if "error" in result else 200
     log.info(f"POST /claude/analyze-image -> {status}")
     return web.json_response(result, status=status)
+
+
+def _find_newest_output_image():
+    """Return the path to the most recently modified image in ComfyUI's output dir, or None."""
+    try:
+        import folder_paths
+        out_dir = folder_paths.get_output_directory()
+    except Exception:
+        log.warning("folder_paths unavailable — cannot locate output images")
+        return None
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    newest, newest_mtime = None, -1.0
+    for root, _dirs, files in os.walk(out_dir):
+        for name in files:
+            if name.lower().endswith(exts):
+                p = os.path.join(root, name)
+                try:
+                    m = os.path.getmtime(p)
+                except OSError:
+                    continue
+                if m > newest_mtime:
+                    newest, newest_mtime = p, m
+    return newest
+
+
+@PromptServer.instance.routes.post("/claude/critique-last")
+async def claude_critique_last(request):
+    """Critique the most recent render in the output directory (sidebar quality loop)."""
+    log.info("POST /claude/critique-last received")
+    data = await request.json()
+    question = (data.get("question") or "").strip() or DEFAULT_CRITIQUE_QUESTION
+    model = data.get("model", "")
+
+    image_path = _find_newest_output_image()
+    if not image_path:
+        log.warning("  no output image found")
+        return web.json_response(
+            {"error": "No rendered image found in the output folder. Queue a generation first."},
+            status=404,
+        )
+    log.info(f"  critiquing newest render: {image_path}")
+
+    prompt = f"{question}\n\nImage file: {image_path}"
+    result = await _run_claude(prompt, model)
+    if "response" in result:
+        result["image_path"] = image_path
+    status = 500 if "error" in result else 200
+    log.info(f"POST /claude/critique-last -> {status}")
+    return web.json_response(result, status=status)
+
+
+# ── Graph node: Claude Image Critic ───────────────────────────────────────────
+
+def _tensor_to_tempfile(image):
+    """Save the first image of a ComfyUI IMAGE batch to a temp PNG and return its path."""
+    import numpy as np
+    from PIL import Image as PILImage
+
+    frame = image[0]
+    arr = frame.cpu().numpy() if hasattr(frame, "cpu") else np.asarray(frame)
+    arr = (np.clip(arr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
+
+    try:
+        import folder_paths
+        temp_dir = folder_paths.get_temp_directory()
+    except Exception:
+        temp_dir = os.path.join(os.path.dirname(__file__), "_tmp")
+    os.makedirs(temp_dir, exist_ok=True)
+
+    path = os.path.join(temp_dir, f"claude_critic_{int(time.time() * 1000)}.png")
+    PILImage.fromarray(arr).save(path)
+    return path
+
+
+class ClaudeImageCritic:
+    """Sends an image to Claude (vision) and outputs a text critique usable in the graph."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "question": ("STRING", {"multiline": True, "default": DEFAULT_CRITIQUE_QUESTION}),
+            },
+            "optional": {
+                "model": ("STRING", {"multiline": False, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("critique",)
+    FUNCTION = "critique"
+    CATEGORY = "Claude"
+    OUTPUT_NODE = True
+
+    def critique(self, image, question, model=""):
+        cfg = _load_config()
+        path = None
+        try:
+            path = _tensor_to_tempfile(image)
+            prompt = f"{question}\n\nImage file: {path}"
+            cmd = _build_cmd(model)
+            log.info(f"ClaudeImageCritic: image={path} model={model!r}")
+            result = _run_sync(cmd, prompt, cfg["timeout_chat"])
+            if result.returncode == 0:
+                text = result.stdout.strip()
+            else:
+                text = f"[Claude error] {result.stderr.strip() or f'exit code {result.returncode}'}"
+        except subprocess.TimeoutExpired:
+            text = f"[Claude error] timed out after {cfg['timeout_chat']}s (increase Chat timeout in settings)"
+        except FileNotFoundError:
+            text = f"[Claude error] 'claude' not found at '{_get_claude_bin()}'"
+        except Exception as e:
+            log.exception("ClaudeImageCritic failed")
+            text = f"[Claude error] {e}"
+        finally:
+            if path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        return {"ui": {"text": [text]}, "result": (text,)}
+
+
+NODE_CLASS_MAPPINGS = {"ClaudeImageCritic": ClaudeImageCritic}
+NODE_DISPLAY_NAME_MAPPINGS = {"ClaudeImageCritic": "Claude Image Critic"}

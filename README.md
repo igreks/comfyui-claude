@@ -6,7 +6,9 @@ A ComfyUI custom node that embeds a Claude AI assistant directly into the ComfyU
 
 - **Sidebar chat panel** — ask Claude anything, optionally with the current workflow attached as context
 - **Quick actions** — one-click buttons to analyze, find issues, fix, optimize, or explain the active workflow
-- **Amend** — describe a change in plain language and get back a modified workflow you can load in one click
+- **Amend** — describe a change in plain language and get back a modified workflow you can load in one click. The amend prompt carries photorealism/artifact tuning knowledge (sampler, CFG, steps, hires pass, VAE, detailers, negative prompt)
+- **Critique → Amend loop** — one click critiques your most recent render for artifacts and AI tells, then pushes a targeted fix straight into Amend
+- **Claude Image Critic node** — a graph node (`Add Node → Claude → Claude Image Critic`) that takes an `IMAGE`, asks Claude about quality/artifacts, and outputs the critique as a `STRING` you can wire onward
 - **Image analysis** — send a generated image path to Claude for description or critique
 - **In-UI settings** — configure the Claude binary path, default model, and timeouts without restarting ComfyUI
 
@@ -63,6 +65,18 @@ Type a message and press **Enter** (or click **Send**). Toggle **"attach workflo
 | Fix Workflow | Returns a corrected workflow as a loadable JSON block |
 | Make Faster / Simpler | Removes redundant nodes, suggests efficient alternatives |
 | Explain Nodes | Describes each node in plain language |
+| 🔍 Critique Last Render | Inspects your newest output image for artifacts/AI tells, then offers a one-click **Fix these issues** button that feeds the critique into Amend |
+
+### Quality loop (photorealism / artifact removal)
+
+To iteratively improve an image:
+
+1. Queue a generation as usual.
+2. Click **🔍 Critique Last Render** — Claude views the newest image in your output folder and lists concrete defects (waxy skin, banding, bad hands, soft detail, …).
+3. Click **✏ Fix these issues in the workflow** — the critique is sent to Amend, which adjusts samplers/CFG/steps/VAE and adds a hires or detail pass as needed.
+4. Load the returned workflow and re-queue. Repeat.
+
+Prefer it in-graph? Drop a **Claude Image Critic** node after your `VAE Decode` (`Add Node → Claude`). It outputs the critique as a `STRING` and shows it on the node after each run.
 
 ### Amend
 
@@ -105,6 +119,7 @@ The plugin exposes these routes on the ComfyUI server:
 | `POST` | `/claude/chat` | Send a chat message, optionally with workflow JSON |
 | `POST` | `/claude/amend` | Amend the workflow with a natural-language command |
 | `POST` | `/claude/analyze-image` | Analyze an image file by path |
+| `POST` | `/claude/critique-last` | Critique the newest image in the output folder for quality/artifacts |
 
 ## Troubleshooting
 

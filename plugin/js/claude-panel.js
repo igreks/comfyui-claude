@@ -411,6 +411,73 @@ async function amendWorkflow(command, messagesEl, sendBtn, amendBtn, modelInput)
     }
 }
 
+function makeApplyAmendButton(critique, messagesEl, sendBtn, amendBtn, modelInput) {
+    const btn = document.createElement("button");
+    btn.className = "claude-quick-btn";
+    btn.style.cssText = "margin-top:10px;display:block;width:100%;background:#1a3d2a;border-color:#2a6a3a;color:#aaffbb;font-size:13px;padding:7px;";
+    btn.textContent = "✏ Fix these issues in the workflow";
+    btn.addEventListener("click", () => {
+        if (sendBtn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = "✓ Sent to Amend";
+        btn.style.background = "#0a2a1a";
+        const command =
+            "The latest render has these quality problems:\n" +
+            critique +
+            "\n\nAdjust the workflow's node parameters to fix these specific issues and improve photorealism " +
+            "(e.g. sampler/scheduler, steps, CFG, the correct VAE, add a hires/second pass or a face/detail pass " +
+            "where needed, strengthen the negative prompt). Keep any fixed seed unchanged so I can compare before and after.";
+        amendWorkflow(command, messagesEl, sendBtn, amendBtn, modelInput);
+    });
+    return btn;
+}
+
+async function critiqueLastRender(messagesEl, sendBtn, amendBtn, modelInput) {
+    addMessage(messagesEl, "user", "[Critique] Review my last render for quality & artifacts");
+    sendBtn.disabled = true;
+    amendBtn.disabled = true;
+    const thinking = addMessage(messagesEl, "assistant", "");
+
+    try {
+        const body = {};
+        const model = modelInput.value.trim();
+        if (model) body.model = model;
+
+        const resp = await fetch("/claude/critique-last", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+
+        if (data.error) {
+            thinking.className = "claude-msg error";
+            thinking.textContent = `Error: ${data.error}`;
+        } else {
+            thinking.innerHTML = "";
+            const textSpan = document.createElement("span");
+            textSpan.style.cssText = "white-space:pre-wrap;word-wrap:break-word;";
+            textSpan.textContent = data.response;
+            thinking.appendChild(textSpan);
+
+            if (data.image_path) {
+                const meta = document.createElement("div");
+                meta.style.cssText = "margin-top:6px;font-size:10px;color:#666;word-break:break-all;";
+                meta.textContent = data.image_path;
+                thinking.appendChild(meta);
+            }
+            thinking.appendChild(makeApplyAmendButton(data.response, messagesEl, sendBtn, amendBtn, modelInput));
+        }
+    } catch (e) {
+        thinking.className = "claude-msg error";
+        thinking.textContent = `Network error: ${e.message}`;
+    } finally {
+        sendBtn.disabled = false;
+        amendBtn.disabled = false;
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+}
+
 app.registerExtension({
     name: "Claude.Assistant",
 
@@ -479,6 +546,13 @@ app.registerExtension({
             { id: "qa-optimize", label: "Make Faster / Simpler", msg: "Optimize this ComfyUI workflow to make it faster and simpler. Remove redundant nodes, suggest more efficient alternatives, and reduce unnecessary steps. Return the improved workflow as a JSON code block (```json ... ```) followed by a summary of the changes made." },
             { id: "qa-explain", label: "Explain Nodes", msg: "List each node in this workflow and explain its purpose in plain language." },
         ];
+        const critiqueBtn = document.createElement("button");
+        critiqueBtn.id = "qa-critique";
+        critiqueBtn.className = "claude-quick-btn";
+        critiqueBtn.textContent = "🔍 Critique Last Render";
+        critiqueBtn.title = "Have Claude inspect your most recent render for artifacts, then push a fix to Amend";
+        critiqueBtn.style.cssText = "background:#3d2a1a;border-color:#6a4a2a;color:#ffcc99;";
+
         const clearBtn = document.createElement("button");
         clearBtn.className = "claude-quick-btn";
         clearBtn.textContent = "Clear";
@@ -490,6 +564,7 @@ app.registerExtension({
             btn.textContent = def.label;
             quickActions.appendChild(btn);
         }
+        quickActions.appendChild(critiqueBtn);
         quickActions.appendChild(clearBtn);
 
         // Amendment row
@@ -624,6 +699,13 @@ app.registerExtension({
         amendBtn.addEventListener("click", doAmend);
         amendInput.addEventListener("keydown", (e) => {
             if (e.key === "Enter") { e.preventDefault(); doAmend(); }
+        });
+
+        // Critique-last-render → amend loop
+        critiqueBtn.addEventListener("click", async () => {
+            if (sendBtn.disabled) return;
+            openPanel();
+            await critiqueLastRender(messages, sendBtn, amendBtn, modelInput);
         });
 
         clearBtn.addEventListener("click", () => {
